@@ -3,6 +3,7 @@
 import vapoursynth as vs
 import numpy as np
 import torch
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Tuple, List
 
 from .rvrt_core import (
@@ -253,15 +254,17 @@ def _create_filter_wrapper_chunked(
     sigma_normalized = sigma / 255.0 if sigma is not None else None
     lock = threading.Lock()
     cache = OrderedDict()
+    # torch keeps a CPU heap per thread and never returns it: on the changing frame threads every new one adds memory
+    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vsrvrt")
 
-    def process_chunk(idx: int) -> torch.Tensor:
+    def process_chunk(idx: int, source: List[vs.VideoFrame]) -> torch.Tensor:
         start_frame, end_frame = chunks[idx]
         num_frames = end_frame - start_frame
         if not quiet:
             print(
                 f"RVRT: Processing chunk {idx + 1}/{len(chunks)} (frames {start_frame}-{end_frame - 1})"
             )
-        frames = [_frame_to_tensor(src_clip.get_frame(n)) for n in range(start_frame, end_frame)]
+        frames = [_frame_to_tensor(frame) for frame in source]
         chunk_tensor = torch.stack(frames, dim=1)
 
         # Pad partial chunks to full chunk_size to avoid model dimension mismatches
@@ -288,7 +291,9 @@ def _create_filter_wrapper_chunked(
             if idx in cache:
                 cache.move_to_end(idx)
                 return cache[idx]
-            output_chunk = process_chunk(idx)
+            # fetched here: only the frame thread knows the VapourSynth environment
+            source = [src_clip.get_frame(n) for n in range(*chunks[idx])]
+            output_chunk = worker.submit(process_chunk, idx, source).result()
             cache[idx] = output_chunk
             while len(cache) > cache_limit:
                 cache.popitem(last=False)
@@ -373,6 +378,8 @@ def _create_filter_wrapper_preview(
 
     # Chunk cache - persists for the session
     chunk_cache = {}
+    # torch keeps a CPU heap per thread and never returns it: on the changing frame threads every new one adds memory
+    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vsrvrt")
 
     # Detect input format
     input_format = src_clip.format
@@ -380,6 +387,29 @@ def _create_filter_wrapper_preview(
     output_format = vs.RGBS if is_float_input else vs.RGB24
 
     sigma_normalized = sigma / 255.0 if sigma is not None else None
+
+    def process_chunk(source: List[vs.VideoFrame]) -> torch.Tensor:
+        num_frames = len(source)
+        chunk_tensor = torch.stack([_frame_to_tensor(frame) for frame in source], dim=1)
+
+        # Pad partial chunks
+        if num_frames < chunk_size:
+            padding = chunk_tensor[:, -1:, :, :, :].repeat(1, chunk_size - num_frames, 1, 1, 1)
+            chunk_tensor = torch.cat([chunk_tensor, padding], dim=1)
+
+        with torch.no_grad():
+            output_chunk = inference.inference(
+                chunk_tensor,
+                sigma=sigma_normalized,
+                tile_size=tile_size,
+                tile_overlap=tile_overlap,
+            )
+        output_chunk = output_chunk[:, :num_frames].cpu()
+
+        # Clear GPU memory
+        del chunk_tensor
+        torch.cuda.empty_cache()
+        return output_chunk
 
     def process_frame(n, f):
         """Process frame n on-demand from cached chunks."""
@@ -404,42 +434,8 @@ def _create_filter_wrapper_preview(
                 )
 
             # Load frames for this chunk
-            frames = []
-            for frame_n in range(start_frame, end_frame):
-                frame = src_clip.get_frame(frame_n)
-                tensor = _frame_to_tensor(frame)
-                frames.append(tensor)
-
-            # Stack into chunk tensor
-            chunk_tensor = torch.stack(frames, dim=1)
-
-            # Pad partial chunks
-            original_num_frames = num_frames
-            if num_frames < chunk_size:
-                pad_length = chunk_size - num_frames
-                last_frame = chunk_tensor[:, -1:, :, :, :]
-                padding = last_frame.repeat(1, pad_length, 1, 1, 1)
-                chunk_tensor = torch.cat([chunk_tensor, padding], dim=1)
-
-            # Process chunk
-            with torch.no_grad():
-                output_chunk = inference.inference(
-                    chunk_tensor,
-                    sigma=sigma_normalized,
-                    tile_size=tile_size,
-                    tile_overlap=tile_overlap,
-                )
-
-            # Crop if padded
-            if original_num_frames < chunk_size:
-                output_chunk = output_chunk[:, :original_num_frames, :, :, :]
-
-            # Cache the chunk
-            chunk_cache[chunk_idx] = output_chunk.cpu()
-
-            # Clear GPU memory
-            del chunk_tensor
-            torch.cuda.empty_cache()
+            source = [src_clip.get_frame(i) for i in range(start_frame, end_frame)]
+            chunk_cache[chunk_idx] = worker.submit(process_chunk, source).result()
 
         # Get the cached chunk
         cached_chunk = chunk_cache[chunk_idx]
